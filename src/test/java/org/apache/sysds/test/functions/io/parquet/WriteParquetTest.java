@@ -23,7 +23,11 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Map;
+import java.util.List;
 
+import org.apache.spark.sql.types.DataTypes;
+import org.apache.sysds.runtime.frame.data.columns.Array;
+import org.apache.sysds.runtime.frame.data.columns.ArrayFactory;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.sysds.common.Types.ValueType;
@@ -34,10 +38,18 @@ import org.apache.sysds.runtime.io.FrameWriterParquet;
 import org.apache.sysds.runtime.io.FrameWriterParquetParallel;
 import org.apache.sysds.test.TestUtils;
 import org.apache.sysds.test.functions.io.parquet.ParquetTestUtils.ParquetMetadataInfo;
+import org.apache.sysds.conf.ConfigurationManager;
+import org.apache.hadoop.fs.Path;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.Assert;
 
 /**
  * Verifies the parquet frame writers against Spark's parquet reader.
@@ -87,6 +99,108 @@ public class WriteParquetTest {
 			for(File c : f.listFiles())
 				deleteRecursive(c);
 		f.delete();
+	}
+
+	/**
+	 * Verifies that Spark preserves null values
+	 * and distinguishes them from zero and false
+	 * in SystemDS-written Parquet files.
+	 */
+
+	@Test
+	public void testSparkReadsNullableColumns() throws Exception {
+		String[] names = {"id", "age", "active"};
+
+		Array<?>[] columns = {
+				ArrayFactory.create(new long[] {1, 2, 3, 4}),
+				ArrayFactory.create(new Integer[] {25, null, 0, 42}),
+				ArrayFactory.create(new Boolean[] {true, null, false, true})
+		};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		// Verify that the input frame contains actual null values.
+		Assert.assertNull(original.get(1, 1));
+		Assert.assertNull(original.get(1, 2));
+
+		FrameWriterParquet writer = new FrameWriterParquet();
+		writer.writeFrameToHDFS(original, TEMP_FILE,
+				original.getNumRows(), original.getNumColumns());
+
+		Dataset<Row> result = ParquetTestUtils.sparkSession()
+				.read().parquet(TEMP_FILE).orderBy("id");
+
+		Assert.assertArrayEquals(names, result.columns());
+		Assert.assertEquals(DataTypes.LongType, result.schema().apply("id").dataType());
+		Assert.assertEquals(DataTypes.IntegerType, result.schema().apply("age").dataType());
+		Assert.assertEquals(DataTypes.BooleanType, result.schema().apply("active").dataType());
+
+		List<Row> rows = result.collectAsList();
+		Assert.assertEquals(4, rows.size());
+
+		for(int i = 0; i < rows.size(); i++) {
+			Assert.assertEquals(original.get(i, 0), rows.get(i).get(0));
+			Assert.assertEquals(original.get(i, 1), rows.get(i).get(1));
+			Assert.assertEquals(original.get(i, 2), rows.get(i).get(2));
+		}
+	}
+
+	/**
+	 * Verifies that Spark reads UTF-8 strings, empty strings
+	 * and null values written by SystemDS.
+	 */
+
+	@Test
+	public void testSparkReadsUtf8Strings() throws Exception {
+		String[] names = {"id", "text"};
+		String[] values = {"Berlin", "Grüße", "مرحبا", "東京", "", null};
+
+		Array<?>[] columns = {
+				ArrayFactory.create(new long[] {1, 2, 3, 4, 5, 6}),
+				ArrayFactory.create(values)
+		};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		FrameWriterParquet writer = new FrameWriterParquet();
+		writer.writeFrameToHDFS(original, TEMP_FILE,
+				original.getNumRows(), original.getNumColumns());
+		// Verify the physical type and logical annotation in the Parquet footer.
+		Path path = new Path(TEMP_FILE);
+
+		try(ParquetFileReader reader = ParquetFileReader.open(
+				HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
+
+			PrimitiveType textColumn = reader.getFooter()
+					.getFileMetaData()
+					.getSchema()
+					.getType("text")
+					.asPrimitiveType();
+
+			Assert.assertEquals(PrimitiveType.PrimitiveTypeName.BINARY,
+					textColumn.getPrimitiveTypeName());
+
+			Assert.assertEquals(LogicalTypeAnnotation.stringType(),
+					textColumn.getLogicalTypeAnnotation());
+
+			Assert.assertEquals(Type.Repetition.OPTIONAL,
+					textColumn.getRepetition());
+		}
+
+		Dataset<Row> result = ParquetTestUtils.sparkSession()
+				.read().parquet(TEMP_FILE).orderBy("id");
+
+		Assert.assertArrayEquals(names, result.columns());
+		Assert.assertEquals(DataTypes.StringType,
+				result.schema().apply("text").dataType());
+
+		List<Row> rows = result.collectAsList();
+		Assert.assertEquals(values.length, rows.size());
+
+		for(int i = 0; i < values.length; i++) {
+			Assert.assertEquals(i + 1L, rows.get(i).getLong(0));
+			Assert.assertEquals(values[i], rows.get(i).getString(1));
+		}
 	}
 
 	@Test
