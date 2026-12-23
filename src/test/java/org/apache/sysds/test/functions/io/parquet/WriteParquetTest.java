@@ -235,6 +235,32 @@ public class WriteParquetTest {
 		TestUtils.compareFrames(original, result, false);
 	}
 
+	/**
+	 * Verifies that an empty frame retains its schema
+	 * when written through the parallel Parquet writer.
+	 */
+	@Test
+	public void testParallelWriterPreservesEmptyFrameSchema() throws Exception {
+		String[] names = {"id", "text"};
+		ValueType[] schema = {ValueType.INT64, ValueType.STRING};
+
+		FrameBlock empty = new FrameBlock(schema, names, 0);
+
+		FrameWriterParquetParallel writer = new FrameWriterParquetParallel();
+		writer.setForcedParallel(true);
+		writer.writeFrameToHDFS(empty, TEMP_PAR_PATH, 0, schema.length);
+
+		Dataset<Row> result = ParquetTestUtils.sparkSession()
+				.read().parquet(TEMP_PAR_PATH);
+
+		Assert.assertArrayEquals(names, result.columns());
+		Assert.assertEquals(DataTypes.LongType,
+				result.schema().apply("id").dataType());
+		Assert.assertEquals(DataTypes.StringType,
+				result.schema().apply("text").dataType());
+		Assert.assertEquals(0L, result.count());
+	}
+
 	@Test
 	public void testForcedParallelWriterRoundTrip() throws Exception {
 		FrameBlock original = indexedRandomFrame(20);

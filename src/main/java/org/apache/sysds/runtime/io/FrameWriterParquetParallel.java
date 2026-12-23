@@ -70,6 +70,13 @@ public class FrameWriterParquetParallel extends FrameWriterParquet {
 		// Create directory for concurrent tasks
 		HDFSTool.createDirIfNotExistOnHDFS(path, DMLConfig.DEFAULT_SHARED_DIR_PERMISSION);
 
+		// Preserve the schema of empty frames in a single part file
+		if(src.getNumRows() == 0){
+			Path partFile = new Path(path, IOUtilFunctions.getPartFileName(0));
+			writeSingleParquetFile(partFile, conf, src);
+			return;
+		}
+
 		// Create and execute write tasks
 		ExecutorService pool = CommonThreadPool.get(numThreads);
 		try {
