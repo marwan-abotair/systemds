@@ -19,37 +19,43 @@
 
 package org.apache.sysds.test.functions.io.parquet;
 
-import java.io.File;
-import java.nio.file.Files;
-import java.util.Arrays;
-import java.util.Map;
-import java.util.List;
-
-import org.apache.spark.sql.types.DataTypes;
-import org.apache.sysds.runtime.frame.data.columns.Array;
-import org.apache.sysds.runtime.frame.data.columns.ArrayFactory;
+import org.apache.hadoop.fs.Path;
+import org.apache.parquet.hadoop.ParquetFileReader;
+import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type;
+import org.apache.parquet.schema.Types;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
+import org.apache.spark.sql.types.DataTypes;
 import org.apache.sysds.common.Types.ValueType;
+import org.apache.sysds.conf.ConfigurationManager;
+import org.apache.sysds.hops.OptimizerUtils;
 import org.apache.sysds.runtime.frame.data.FrameBlock;
+import org.apache.sysds.runtime.frame.data.columns.Array;
+import org.apache.sysds.runtime.frame.data.columns.ArrayFactory;
 import org.apache.sysds.runtime.io.FrameReaderParquet;
 import org.apache.sysds.runtime.io.FrameReaderParquetParallel;
 import org.apache.sysds.runtime.io.FrameWriterParquet;
 import org.apache.sysds.runtime.io.FrameWriterParquetParallel;
 import org.apache.sysds.test.TestUtils;
 import org.apache.sysds.test.functions.io.parquet.ParquetTestUtils.ParquetMetadataInfo;
-import org.apache.sysds.conf.ConfigurationManager;
-import org.apache.hadoop.fs.Path;
-import org.apache.parquet.hadoop.ParquetFileReader;
-import org.apache.parquet.hadoop.util.HadoopInputFile;
-import org.apache.parquet.schema.LogicalTypeAnnotation;
-import org.apache.parquet.schema.PrimitiveType;
-import org.apache.parquet.schema.Type;
+import org.apache.sysds.utils.stats.InfrastructureAnalyzer;
 import org.junit.After;
 import org.junit.AfterClass;
+import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.junit.Assert;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Verifies the parquet frame writers against Spark's parquet reader.
@@ -101,12 +107,6 @@ public class WriteParquetTest {
 		f.delete();
 	}
 
-	/**
-	 * Verifies that Spark preserves null values
-	 * and distinguishes them from zero and false
-	 * in SystemDS-written Parquet files.
-	 */
-
 	@Test
 	public void testSparkReadsNullableColumns() throws Exception {
 		String[] names = {"id", "age", "active"};
@@ -119,7 +119,7 @@ public class WriteParquetTest {
 
 		FrameBlock original = new FrameBlock(columns, names);
 
-		// Verify that the input frame contains actual null values.
+		// make sure the frame still contains nulls before writing
 		Assert.assertNull(original.get(1, 1));
 		Assert.assertNull(original.get(1, 2));
 
@@ -145,11 +145,6 @@ public class WriteParquetTest {
 		}
 	}
 
-	/**
-	 * Verifies that Spark reads UTF-8 strings, empty strings
-	 * and null values written by SystemDS.
-	 */
-
 	@Test
 	public void testSparkReadsUtf8Strings() throws Exception {
 		String[] names = {"id", "text"};
@@ -165,12 +160,13 @@ public class WriteParquetTest {
 		FrameWriterParquet writer = new FrameWriterParquet();
 		writer.writeFrameToHDFS(original, TEMP_FILE,
 				original.getNumRows(), original.getNumColumns());
-		// Verify the physical type and logical annotation in the Parquet footer.
+
 		Path path = new Path(TEMP_FILE);
 
 		try(ParquetFileReader reader = ParquetFileReader.open(
 				HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
 
+			// strings are stored as BINARY with a STRING annotation
 			PrimitiveType textColumn = reader.getFooter()
 					.getFileMetaData()
 					.getSchema()
@@ -200,6 +196,104 @@ public class WriteParquetTest {
 		for(int i = 0; i < values.length; i++) {
 			Assert.assertEquals(i + 1L, rows.get(i).getLong(0));
 			Assert.assertEquals(values[i], rows.get(i).getString(1));
+		}
+	}
+
+	/**
+	 * Tests parallel parquet writes with two output partitions.
+	 * The size estimate and write parallelism are mocked to exercise
+	 * the partitioning logic with a small frame.
+	 */
+	@Test
+	public void testParallelWriterPreservesMultiPartData() throws Exception {
+		String[] names = {"id", "age", "active", "text"};
+
+		Array<?>[] columns = {
+				ArrayFactory.create(new long[] {1, 2, 3, 4, 5, 6, 7}),
+				ArrayFactory.create(new Integer[] {25, 0, 42, null, 0, 31, null}),
+				ArrayFactory.create(new Boolean[] {true, false, true, null, false, true, false}),
+				ArrayFactory.create(new String[] {"Berlin", "Grüße", "東京", "مرحبا", "", "München", null})
+		};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		// check the values on either side of the partition boundary
+		Assert.assertNull(original.get(3, 1));
+		Assert.assertNull(original.get(3, 2));
+		Assert.assertNull(original.get(6, 3));
+		Assert.assertEquals(0, original.get(4, 1));
+		Assert.assertEquals(false, original.get(4, 2));
+		Assert.assertEquals("", original.get(4, 3));
+
+		FrameWriterParquetParallel writer = new FrameWriterParquetParallel();
+		long blockSize = InfrastructureAnalyzer.getHDFSBlockSize();
+
+		// split the small frame into two parts without requiring a large input
+		try(MockedStatic<OptimizerUtils> mocked =
+					Mockito.mockStatic(OptimizerUtils.class, Mockito.CALLS_REAL_METHODS)) {
+
+			mocked.when(() -> OptimizerUtils.estimateSizeExactFrame(
+							original.getNumRows(), original.getNumColumns()))
+					.thenReturn(2L * blockSize);
+
+			mocked.when(OptimizerUtils::getParallelBinaryWriteParallelism)
+					.thenReturn(2);
+
+			writer.writeFrameToHDFS(original, TEMP_PAR_PATH,
+					original.getNumRows(), original.getNumColumns());
+		}
+
+		// ignore hidden files and Hadoop metadata
+		File[] parts = new File(TEMP_PAR_PATH).listFiles(
+				f -> f.isFile() && !f.getName().startsWith(".")
+						&& !f.getName().startsWith("_"));
+
+		Assert.assertNotNull(parts);
+		Assert.assertEquals(2, parts.length);
+
+		List<Type> expectedFields = Arrays.asList(
+				Types.optional(PrimitiveTypeName.INT64).named("id"),
+				Types.optional(PrimitiveTypeName.INT32).named("age"),
+				Types.optional(PrimitiveTypeName.BOOLEAN).named("active"),
+				Types.optional(PrimitiveTypeName.BINARY)
+						.as(LogicalTypeAnnotation.stringType()).named("text")
+		);
+
+		long[] rowCounts = new long[parts.length];
+
+		// check the row count and schema of each part
+		for(int i = 0; i < parts.length; i++) {
+			Path path = new Path(parts[i].getPath());
+
+			try(ParquetFileReader reader = ParquetFileReader.open(
+					HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
+				rowCounts[i] = reader.getRecordCount();
+				Assert.assertEquals(expectedFields,
+						reader.getFooter().getFileMetaData().getSchema().getFields());
+			}
+		}
+
+		Arrays.sort(rowCounts);
+		Assert.assertArrayEquals(new long[] {3, 4}, rowCounts);
+
+		// read all parts together without supplying a schema
+		Dataset<Row> result = ParquetTestUtils.sparkSession()
+				.read().parquet(TEMP_PAR_PATH);
+
+		Assert.assertArrayEquals(names, result.columns());
+		Assert.assertEquals(DataTypes.LongType, result.schema().apply("id").dataType());
+		Assert.assertEquals(DataTypes.IntegerType, result.schema().apply("age").dataType());
+		Assert.assertEquals(DataTypes.BooleanType, result.schema().apply("active").dataType());
+		Assert.assertEquals(DataTypes.StringType, result.schema().apply("text").dataType());
+
+		List<Row> rows = result.orderBy("id").collectAsList();
+		Assert.assertEquals(original.getNumRows(), rows.size());
+
+		for(int r = 0; r < rows.size(); r++) {
+			for(int c = 0; c < names.length; c++) {
+				Assert.assertEquals("ID " + original.get(r, 0) + ", column " + names[c],
+						original.get(r, c), rows.get(r).get(c));
+			}
 		}
 	}
 
@@ -235,10 +329,6 @@ public class WriteParquetTest {
 		TestUtils.compareFrames(original, result, false);
 	}
 
-	/**
-	 * Verifies that an empty frame retains its schema
-	 * when written through the parallel Parquet writer.
-	 */
 	@Test
 	public void testParallelWriterPreservesEmptyFrameSchema() throws Exception {
 		String[] names = {"id", "text"};
@@ -247,6 +337,8 @@ public class WriteParquetTest {
 		FrameBlock empty = new FrameBlock(schema, names, 0);
 
 		FrameWriterParquetParallel writer = new FrameWriterParquetParallel();
+
+		// avoid the fallback to the sequential writer for empty frames
 		writer.setForcedParallel(true);
 		writer.writeFrameToHDFS(empty, TEMP_PAR_PATH, 0, schema.length);
 
