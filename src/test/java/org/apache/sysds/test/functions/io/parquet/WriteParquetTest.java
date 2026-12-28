@@ -63,7 +63,6 @@ import java.util.Map;
 
 /**
  * Verifies the parquet frame writers against Spark's parquet reader.
- *
  * Column 0 carries the row index so Spark reads of multi-file outputs can be compared order-independently (sorted by
  * id), since engines do not guarantee row order across files.
  */
@@ -260,6 +259,22 @@ public class WriteParquetTest {
 						original.get(r, c), rows.get(r).get(c));
 			}
 		}
+	}
+
+	@Test
+	public void testParallelWriterSkipsEmptyPartitions() throws Exception {
+		String[] names = {"id"};
+		Array<?>[] columns = {ArrayFactory.create(new long[] {1,2,3,4,5})};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		// five rows across four threads result in three non-empty partitions
+		writeFrameWithParallelism(original, 4);
+
+		List<Type> expectedFields = Arrays.asList(
+				Types.optional(PrimitiveTypeName.INT64).named("id"));
+
+		verifyPartFiles(expectedFields, 1, 2, 2);
 	}
 
 	/**
