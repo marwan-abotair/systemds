@@ -22,6 +22,9 @@ package org.apache.sysds.test.functions.io.parquet;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
@@ -294,6 +297,47 @@ public class WriteParquetTest {
 				Assert.assertEquals("ID " + original.get(r, 0) + ", column " + names[c],
 						original.get(r, c), rows.get(r).get(c));
 			}
+		}
+	}
+
+	/**
+	 * Checks that each configured compression codec is recorded in the
+	 * parquet footer and that Spark can read the resulting file.
+	 */
+	@Test
+	public void testSparkReadsCompressedParquet() throws Exception {
+		FrameBlock original = indexedRandomFrame(100);
+
+		CompressionCodecName[] codecs = {
+				CompressionCodecName.UNCOMPRESSED,
+				CompressionCodecName.SNAPPY,
+				CompressionCodecName.GZIP,
+				CompressionCodecName.ZSTD,
+		};
+
+		for(CompressionCodecName codec : codecs) {
+			FrameWriterParquet writer = new FrameWriterParquet(
+					codec, FrameWriterParquet.DictEncoding.STRING_ONLY
+			);
+
+			writer.writeFrameToHDFS(original, TEMP_FILE, original.getNumRows(), original.getNumColumns());
+
+			Path path = new Path(TEMP_FILE);
+
+			// verify the compression codec of each column chunk
+			try(ParquetFileReader reader = ParquetFileReader.open(
+				HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
+				Assert.assertFalse(reader.getFooter().getBlocks().isEmpty());
+
+				for (BlockMetaData block : reader.getFooter().getBlocks()) {
+					for (ColumnChunkMetaData column : block.getColumns()) {
+						Assert.assertEquals(codec, column.getCodec());
+					}
+				}
+			}
+
+			FrameBlock result = sparkReadSorted(TEMP_FILE, original.getColumnNames());
+			TestUtils.compareFrames(original, result, false);
 		}
 	}
 
