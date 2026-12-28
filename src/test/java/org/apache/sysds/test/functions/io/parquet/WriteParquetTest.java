@@ -55,6 +55,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
@@ -228,31 +229,7 @@ public class WriteParquetTest {
 		Assert.assertEquals(false, original.get(4, 2));
 		Assert.assertEquals("", original.get(4, 3));
 
-		FrameWriterParquetParallel writer = new FrameWriterParquetParallel();
-		long blockSize = InfrastructureAnalyzer.getHDFSBlockSize();
-
-		// split the small frame into two parts without requiring a large input
-		try(MockedStatic<OptimizerUtils> mocked =
-					Mockito.mockStatic(OptimizerUtils.class, Mockito.CALLS_REAL_METHODS)) {
-
-			mocked.when(() -> OptimizerUtils.estimateSizeExactFrame(
-							original.getNumRows(), original.getNumColumns()))
-					.thenReturn(2L * blockSize);
-
-			mocked.when(OptimizerUtils::getParallelBinaryWriteParallelism)
-					.thenReturn(2);
-
-			writer.writeFrameToHDFS(original, TEMP_PAR_PATH,
-					original.getNumRows(), original.getNumColumns());
-		}
-
-		// ignore hidden files and Hadoop metadata
-		File[] parts = new File(TEMP_PAR_PATH).listFiles(
-				f -> f.isFile() && !f.getName().startsWith(".")
-						&& !f.getName().startsWith("_"));
-
-		Assert.assertNotNull(parts);
-		Assert.assertEquals(2, parts.length);
+		writeFrameWithParallelism(original, 2);
 
 		List<Type> expectedFields = Arrays.asList(
 				Types.optional(PrimitiveTypeName.INT64).named("id"),
@@ -262,22 +239,7 @@ public class WriteParquetTest {
 						.as(LogicalTypeAnnotation.stringType()).named("text")
 		);
 
-		long[] rowCounts = new long[parts.length];
-
-		// check the row count and schema of each part
-		for(int i = 0; i < parts.length; i++) {
-			Path path = new Path(parts[i].getPath());
-
-			try(ParquetFileReader reader = ParquetFileReader.open(
-					HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
-				rowCounts[i] = reader.getRecordCount();
-				Assert.assertEquals(expectedFields,
-						reader.getFooter().getFileMetaData().getSchema().getFields());
-			}
-		}
-
-		Arrays.sort(rowCounts);
-		Assert.assertArrayEquals(new long[] {3, 4}, rowCounts);
+		verifyPartFiles(expectedFields, 3, 4);
 
 		// read all parts together without supplying a schema
 		Dataset<Row> result = ParquetTestUtils.sparkSession()
@@ -446,6 +408,55 @@ public class WriteParquetTest {
 		writer.writeFrameToHDFS(fb.slice(0, rows / 2 - 1), TEMP_PAR_PATH + "/part-0.parquet", rows / 2, SCHEMA.length);
 		writer.writeFrameToHDFS(fb.slice(rows / 2, rows - 1), TEMP_PAR_PATH + "/part-1.parquet", rows - rows / 2,
 			SCHEMA.length);
+	}
+
+	/**
+	 * Controls the estimated frame size and write parallelism so small
+	 * test frames can exercise the parallel writer.
+	 */
+	private static void writeFrameWithParallelism(FrameBlock frame, int parallelism) throws IOException {
+		FrameWriterParquetParallel writer = new FrameWriterParquetParallel();
+		long blockSize = InfrastructureAnalyzer.getHDFSBlockSize();
+
+		try (MockedStatic<OptimizerUtils> mocked = Mockito.mockStatic(OptimizerUtils.class, Mockito.CALLS_REAL_METHODS)) {
+			mocked.when(() -> OptimizerUtils.estimateSizeExactFrame(
+					frame.getNumRows(), frame.getNumColumns()))
+					.thenReturn(parallelism * blockSize);
+
+			mocked.when(OptimizerUtils::getParallelBinaryWriteParallelism)
+					.thenReturn(parallelism);
+
+			writer.writeFrameToHDFS(frame, TEMP_PAR_PATH, frame.getNumRows(), frame.getNumColumns());
+		}
+	}
+
+	/**
+	 * Checks the schema and row counts of the part files
+	 * independently of their names and directory order.
+	 */
+	private static void verifyPartFiles(List<Type> expectedFields, long... expectedRows)
+		throws IOException {
+		File[] parts = new File(TEMP_PAR_PATH).listFiles(
+		f -> f.isFile() && !f.getName().startsWith(".")
+				&& !f.getName().startsWith("_"));
+		Assert.assertNotNull(parts);
+		Assert.assertEquals(expectedRows.length, parts.length);
+
+		long[] rowCounts = new long[parts.length];
+
+		for (int i = 0; i < parts.length; i++) {
+			Path path = new Path(parts[i].getPath());
+
+			try (ParquetFileReader reader = ParquetFileReader.open(
+					HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
+				rowCounts[i] = reader.getRecordCount();
+				Assert.assertEquals(parts[i].getName(), expectedFields, reader.getFooter().getFileMetaData().getSchema().getFields());
+			}
+		}
+		long[] sortedExpected = expectedRows.clone();
+		Arrays.sort(sortedExpected);
+		Arrays.sort(rowCounts);
+		Assert.assertArrayEquals(sortedExpected, rowCounts);
 	}
 
 	private static FrameBlock sparkReadSorted(String path, String[] names) {
