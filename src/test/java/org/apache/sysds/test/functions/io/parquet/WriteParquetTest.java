@@ -20,6 +20,7 @@
 package org.apache.sysds.test.functions.io.parquet;
 
 import org.apache.hadoop.fs.Path;
+import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
@@ -42,6 +43,7 @@ import org.apache.sysds.runtime.frame.data.columns.ArrayFactory;
 import org.apache.sysds.runtime.io.FrameReaderParquet;
 import org.apache.sysds.runtime.io.FrameReaderParquetParallel;
 import org.apache.sysds.runtime.io.FrameWriterParquet;
+import org.apache.sysds.runtime.io.FrameWriterParquet.DictEncoding;
 import org.apache.sysds.runtime.io.FrameWriterParquetParallel;
 import org.apache.sysds.test.TestUtils;
 import org.apache.sysds.test.functions.io.parquet.ParquetTestUtils.ParquetMetadataInfo;
@@ -315,6 +317,76 @@ public class WriteParquetTest {
 
 			FrameBlock result = sparkReadSorted(TEMP_FILE, original.getColumnNames());
 			TestUtils.compareFrames(original, result, false);
+		}
+	}
+
+	@Test
+	public void testSparkReadsDictionaryEncodedParquet() throws Exception {
+		String[] names = {"id", "city", "category"};
+		String[] values = {"Berlin", "München", "東京", "مرحبا", "", null};
+
+		int rows = 1000;
+		long[] ids = new long[rows];
+		String[] cities = new String[rows];
+		int[] categories = new int[rows];
+
+		// repeated values to make dictionary encoding effective
+		for (int i = 0; i < rows; i++) {
+			ids[i] = i;
+			cities[i] = values[i % values.length];
+			categories[i] = i % 4;
+		}
+
+		Array<?>[] columns = {
+			ArrayFactory.create(ids),
+			ArrayFactory.create(cities),
+			ArrayFactory.create(categories)
+		};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		for (DictEncoding mode : DictEncoding.values()) {
+			FrameWriterParquet writer = new FrameWriterParquet(CompressionCodecName.ZSTD, mode);
+			writer.writeFrameToHDFS(original, TEMP_FILE, rows, names.length);
+
+			Path path = new Path(TEMP_FILE);
+
+			// verify dictionary usage on the low-cardinality columns
+			try(ParquetFileReader reader = ParquetFileReader.open(
+				HadoopInputFile.fromPath(path, ConfigurationManager.getCachedJobConf()))) {
+				Assert.assertFalse(reader.getFooter().getBlocks().isEmpty());
+
+				for(BlockMetaData block : reader.getFooter().getBlocks()) {
+					List<ColumnChunkMetaData> chunks = block.getColumns();
+					Assert.assertEquals(names.length, chunks.size());
+
+
+					for (int c = 1; c < names.length; c++) {
+						EncodingStats stats = chunks.get(c).getEncodingStats();
+						Assert.assertNotNull(stats);
+
+						boolean expected = mode == DictEncoding.ALL_ON ||
+							(mode == DictEncoding.STRING_ONLY && c == 1);
+
+						Assert.assertEquals(mode+ " - " + names[c],
+								expected, stats.hasDictionaryEncodedPages());
+					}
+				}
+			}
+
+			// verify decoded values with Spark
+			Dataset<Row> result = ParquetTestUtils.sparkSession()
+					.read().parquet(TEMP_FILE).orderBy("id");
+
+			Assert.assertArrayEquals(names, result.columns());
+
+			List<Row> actual = result.collectAsList();
+			Assert.assertEquals(rows, actual.size());
+
+			for(int r = 0; r < rows; r++)
+				for(int c = 0; c < names.length; c++)
+					Assert.assertEquals(mode + " - row " + r + ", column " + names[c],
+							original.get(r, c), actual.get(r).get(c));
 		}
 	}
 
