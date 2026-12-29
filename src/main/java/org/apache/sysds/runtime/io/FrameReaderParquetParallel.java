@@ -20,20 +20,19 @@ package org.apache.sysds.runtime.io;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
+import org.apache.parquet.schema.PrimitiveType;
 import org.apache.sysds.common.Types.ValueType;
 import org.apache.sysds.hops.OptimizerUtils;
+import org.apache.sysds.runtime.frame.data.columns.ABooleanArray;
 import org.apache.sysds.runtime.util.CommonThreadPool;
 
 /**
@@ -43,11 +42,8 @@ import org.apache.sysds.runtime.util.CommonThreadPool;
 public class FrameReaderParquetParallel extends FrameReaderParquet {
 
 	@Override
-	protected void readParquetFrameFromHDFS(Path path, Configuration conf, Object[] dest, ValueType[] schema,
-		String[] names, long rlen) throws IOException {
-		FileSystem fs = IOUtilFunctions.getFileSystem(path);
-		Path[] files = IOUtilFunctions.getSequenceFilePaths(fs, path);
-		Arrays.sort(files, Comparator.comparing(Path::getName));
+	protected void readParquetFrameFromHDFS(Path[] files, Configuration conf, Object[] dest, ABooleanArray[] present,
+		ValueType[] schema, String[] names, PrimitiveType[] sourceTypes, long rlen) throws IOException {
 		int numThreads = Math.min(OptimizerUtils.getParallelBinaryReadParallelism(), files.length);
 
 		long[] offsets = new long[files.length];
@@ -66,13 +62,17 @@ public class FrameReaderParquetParallel extends FrameReaderParquet {
 		try {
 			List<ReadFileTask> tasks = new ArrayList<>();
 			for(int i = 0; i < files.length; i++)
-				tasks.add(new ReadFileTask(files[i], conf, dest, schema, names, rlen, (int) offsets[i]));
+				tasks.add(new ReadFileTask(files[i], conf, dest, present, schema, names, sourceTypes, rlen, (int) offsets[i]));
 
 			for(Future<Object> task : pool.invokeAll(tasks))
 				task.get();
 		}
+		catch(InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new IOException("Interrupted during parallel read of Parquet frame.", e);
+		}
 		catch(Exception e) {
-			throw new IOException("Failed parallel read of Parquet frame.", e);
+			throw new IOException("Failed parallel read of Parquet frame: " + e.getMessage(), e);
 		}
 		finally {
 			pool.shutdown();
@@ -83,25 +83,30 @@ public class FrameReaderParquetParallel extends FrameReaderParquet {
 		private final Path path;
 		private final Configuration conf;
 		private final Object[] dest;
+		// Adjacent files can share a mask word. BitSetArray synchronizes individual set calls.
+		private final ABooleanArray[] present;
 		private final ValueType[] schema;
 		private final String[] names;
+		private final PrimitiveType[] sourceTypes;
 		private final long rlen;
 		private final int rowOffset;
 
-		public ReadFileTask(Path path, Configuration conf, Object[] dest, ValueType[] schema, String[] names, long rlen,
-			int rowOffset) {
+		public ReadFileTask(Path path, Configuration conf, Object[] dest, ABooleanArray[] present, ValueType[] schema,
+			String[] names, PrimitiveType[] sourceTypes, long rlen, int rowOffset) {
 			this.path = path;
 			this.conf = conf;
 			this.dest = dest;
+			this.present = present;
 			this.schema = schema;
 			this.names = names;
+			this.sourceTypes = sourceTypes;
 			this.rlen = rlen;
 			this.rowOffset = rowOffset;
 		}
 
 		@Override
 		public Object call() throws Exception {
-			readSingleParquetFile(path, conf, dest, schema, names, rlen, rowOffset);
+			readSingleParquetFile(path, conf, dest, present, schema, names, sourceTypes, rlen, rowOffset);
 			return null;
 		}
 	}
