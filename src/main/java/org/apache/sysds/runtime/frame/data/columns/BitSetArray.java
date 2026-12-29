@@ -59,7 +59,7 @@ public class BitSetArray extends ABooleanArray {
 	public BitSetArray(long[] data, int size) {
 		super(size);
 		_data = data;
-		if(_size > _data.length * 64)
+		if(_size > _data.length * 64L)
 			throw new DMLRuntimeException("Invalid allocation long array must be long enough");
 		if(_data.length > longSize(_size))
 			throw new DMLRuntimeException("Invalid allocation long array must not be to long: " + _data.length + " "
