@@ -126,8 +126,7 @@ public class FrameReaderWriterParquetTest {
 		assertEquals("true", out.get(0, 2));
 		assertEquals("2.5", out.get(0, 3));
 		assertEquals(7.0, ((Number) out.get(0, 4)).doubleValue(), 0.0);
-		// numeric nulls keep the array default
-		assertEquals(0.0, ((Number) out.get(1, 4)).doubleValue(), 0.0);
+		org.junit.Assert.assertNull(out.get(1, 4));
 	}
 
 	private void runWriteReadRoundTrip(int rows, int cols, long seed) throws IOException {

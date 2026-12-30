@@ -50,6 +50,7 @@ import org.apache.spark.sql.types.StructType;
 import org.apache.sysds.common.Types.ValueType;
 import org.apache.sysds.conf.ConfigurationManager;
 import org.apache.sysds.runtime.frame.data.FrameBlock;
+import org.apache.sysds.runtime.frame.data.columns.ArrayFactory;
 import org.apache.sysds.test.AutomatedTestBase;
 
 class ParquetTestUtils {
@@ -136,7 +137,13 @@ class ParquetTestUtils {
 	/** Converts collected Spark rows into a FrameBlock */
 	static FrameBlock toFrameBlock(List<Row> rows, ValueType[] schema, String[] names) {
 		FrameBlock fb = new FrameBlock(schema, names);
-		fb.ensureAllocatedColumns(rows.size());
+		if(rows.isEmpty())
+			return fb;
+		for(int c = 0; c < schema.length; c++) {
+			final int col = c;
+			boolean hasNull = rows.stream().anyMatch(row -> row.isNullAt(col));
+			fb.setColumn(c, ArrayFactory.allocate(schema[c], rows.size(), hasNull));
+		}
 		for(int r = 0; r < rows.size(); r++)
 			for(int c = 0; c < schema.length; c++)
 				fb.set(r, c, rows.get(r).get(c));
