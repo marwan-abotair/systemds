@@ -22,7 +22,6 @@ package org.apache.sysds.hops.estim;
 import org.apache.commons.lang3.ArrayUtils;
 import org.apache.commons.lang3.NotImplementedException;
 import org.apache.sysds.hops.OptimizerUtils;
-import org.apache.sysds.hops.estim.EstimatorBasicAvg.ScalarSparsity;
 import org.apache.sysds.runtime.data.DenseBlock;
 import org.apache.sysds.runtime.data.SparseBlock;
 import org.apache.sysds.runtime.matrix.data.LibMatrixAgg;
@@ -55,9 +54,9 @@ public class EstimatorMatrixHistogram extends SparsityEstimator
 	}
 	
 	@Override
-	public SparsityInformation estim(MMNode root) {
-		SparsityInformation outSpInfo = root.getSparsityInformation();
-		if(!(outSpInfo instanceof MatrixHistogram)) {
+	public MatrixHistogram estim(MMNode root) {
+		MatrixHistogram outSpInfo = getCachedSparsityInformation(root);
+		if(outSpInfo == null) {
 			outSpInfo = estimIntern(root);
 		}
 		return outSpInfo;
@@ -88,32 +87,28 @@ public class EstimatorMatrixHistogram extends SparsityEstimator
 	}
 
 	@Override
-	public MMNode getInputMMNode(MatrixBlock mb) {
-		MMNode node = new MMNode(mb);
-		getCachedSparsityInformation(node);
-		return node;
-	}
-
-	private MatrixHistogram getCachedSparsityInformation(MMNode node) {
+	protected MatrixHistogram getCachedSparsityInformation(MMNode node) {
 		if(node == null)
 			return null;
-		// ensure sparsity information is properly cached and reused
-		estim(node); // recursively obtain sparsity information
-		return (MatrixHistogram)node.getSparsityInformation();
+		// reuse cached sparsity information
+		if(node.getSparsityInformation() instanceof MatrixHistogram spOut)
+			return spOut;
+		else
+			return null;
 	}
 
 	private MatrixHistogram estimIntern(MMNode node) {
+		if(node == null)
+			return null;
 		MatrixHistogram mhOut = null;
 		if(node.isLeaf()) {
-			if(node.getData() != null) {
+			if(node.getData() != null)
 				mhOut = new MatrixHistogram(node.getData(), _useExtended);
-				node.setSparsityInformation(mhOut);
-			}
 		}
 		else {
 			// NOTE: not estimateInputs due to handling of topLevel
-			MatrixHistogram h1 = getCachedSparsityInformation(node.getLeft());
-			MatrixHistogram h2 = getCachedSparsityInformation(node.getRight());
+			MatrixHistogram h1 = estim(node.getLeft());
+			MatrixHistogram h2 = estim(node.getRight());
 
 			if(h1 == null || (h2 == null && node.getOp().isBinaryOp()))
 				return null;
@@ -125,8 +120,8 @@ public class EstimatorMatrixHistogram extends SparsityEstimator
 			if( h2 != null && node.getRight() != null )
 				h2.setData(node.getRight().isLeaf() ? node.getRight().getData() : null);
 			mhOut = MatrixHistogram.deriveOutputHistogram(h1, h2, ret, node.getOp(), node.getMisc());
-			node.setSparsityInformation(mhOut);
 		}
+		node.setSparsityInformation(mhOut);
 		return mhOut;
 	}
 
@@ -375,31 +370,6 @@ public class EstimatorMatrixHistogram extends SparsityEstimator
 				case DIAG:    return deriveDiagHistogram(h1);
 				case TRANS:   return deriveTransHistogram(h1);
 				case RESHAPE: return deriveReshapeHistogram(h1, (int)misc[0], (int)misc[1]);
-				default:
-					throw new NotImplementedException();
-			}
-		}
-
-		public static SparsityInformation deriveOutputSparsity(MatrixHistogram h1, MatrixHistogram h2, double spOut, OpCode op, long[] misc) {
-			switch(op) {
-				case MM:
-					return new ScalarSparsity(h1.getNumRows(), h2.getNumColumns(), spOut);
-				case MULT:
-				case PLUS:
-				case NEQZERO:
-				case EQZERO:
-					return new ScalarSparsity(h1.getNumRows(), h1.getNumColumns(), spOut);
-				case RBIND:
-					return new ScalarSparsity(h1.getNumRows()+h2.getNumRows(), h1.getNumColumns(), spOut);
-				case CBIND:
-					return new ScalarSparsity(h1.getNumRows(), h1.getNumColumns()+h2.getNumColumns(), spOut);
-				case DIAG:
-					int ncol = h1.getNumColumns()==1 ? h1.getNumRows() : 1;
-					return new ScalarSparsity(h1.getNumRows(), ncol, spOut);
-				case TRANS:
-					return new ScalarSparsity(h1.getNumColumns(), h1.getNumRows(), h1.getAvgSparsity());
-				case RESHAPE:
-					return new ScalarSparsity((int)misc[0], (int)misc[1], spOut);
 				default:
 					throw new NotImplementedException();
 			}
