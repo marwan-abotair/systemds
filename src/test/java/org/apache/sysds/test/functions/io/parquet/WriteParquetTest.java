@@ -391,6 +391,73 @@ public class WriteParquetTest {
 	}
 
 	@Test
+	public void testSparkReadsMultipleRowGroups() throws Exception {
+		String[] names = {"id", "value", "text"};
+		String[] texts = {"Berlin", "Grüße", "東京", "مرحبا", "", null};
+
+		int rows = 4096;
+		long rowGroupSize = 16 * 1024L;
+		long[] ids = new long[rows];
+		Integer[] values = new Integer[rows];
+		String[] labels = new String[rows];
+
+		for (int i = 0; i < rows; i++) {
+			ids[i] = i;
+			if(i % 7 == 0)
+				values[i] = null;
+			else
+				values[i] = i % 11;
+			labels[i] = texts[i % texts.length];
+		}
+
+		Array<?>[] columns = {
+				ArrayFactory.create(ids),
+				ArrayFactory.create(values),
+				ArrayFactory.create(labels)
+		};
+
+		FrameBlock original = new FrameBlock(columns, names);
+
+		// use a small row group size to produce multiple groups in one file
+		FrameWriterParquet writer = new FrameWriterParquet(
+			CompressionCodecName.UNCOMPRESSED, DictEncoding.ALL_OFF, rowGroupSize);
+		writer.writeFrameToHDFS(original, TEMP_FILE, rows, names.length);
+
+		Path path = new Path(TEMP_FILE);
+
+		// verify row group counts and total number of rows
+		try(ParquetFileReader reader = ParquetFileReader.open(
+			HadoopInputFile.fromPath(path,ConfigurationManager.getCachedJobConf()))) {
+			List<BlockMetaData> groups = reader.getFooter().getBlocks();
+			Assert.assertTrue("Expected multiple row groups", groups.size() > 1);
+
+			long totalRows = 0;
+			for(BlockMetaData group : groups) {
+				Assert.assertTrue("Unexpected empty row group", group.getRowCount() > 0);
+				totalRows += group.getRowCount();
+			}
+
+			Assert.assertEquals(rows, totalRows);
+		}
+
+		// verify data integrity across row group boundaries
+		Dataset<Row> result = ParquetTestUtils.sparkSession()
+				.read().parquet(TEMP_FILE).orderBy("id");
+
+		Assert.assertArrayEquals(names, result.columns());
+
+		List<Row> actual = result.collectAsList();
+		Assert.assertEquals(rows, actual.size());
+
+		for (int r = 0; r < rows; r++) {
+			for (int c = 0; c < names.length; c++) {
+				Assert.assertEquals("Row " + r + ", column " + names[c],
+						original.get(r, c), actual.get(r).get(c));
+			}
+		}
+	}
+
+	@Test
 	public void testSparkReadsMultiPartFiles() throws Exception {
 		FrameBlock original = indexedRandomFrame(60);
 		writeTwoParts(original);
